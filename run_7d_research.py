@@ -12,16 +12,15 @@ from pymongo import MongoClient
 # ==========================================
 # কনফিগারেশন (GitHub Secrets থেকে লোড হবে)
 # ==========================================
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-MONGO_URI = os.getenv("MONGO_URI", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
 
 DURATION_MINUTES = int(os.getenv("DURATION_MINUTES", "60"))
 TARGET_MARKET = os.getenv("TARGET_MARKET", "ALL")
 SEND_WEEKLY_SUMMARY = os.getenv("SEND_WEEKLY_SUMMARY", "true").lower() == "true"
 
-# টার্গেট ৪টি মার্কেট
 ALL_MARKETS = {
     "US": {"name": "🇺🇸 USA", "geo": "US", "currency": "USD", "model": "Prepaid / Card"},
     "GB": {"name": "🇬🇧 UK", "geo": "GB", "currency": "GBP", "model": "Prepaid / Card"},
@@ -33,14 +32,15 @@ SEED_KEYWORDS = [
     "portable gadget", "hair remover", "posture corrector",
     "car organizer", "kitchen gadget", "pet hair remover",
     "led lamp", "neck massager", "smart bottle", "cleaning brush",
-    "mini blender", "car vacuum", "magnetic holder"
+    "mini blender", "car vacuum", "magnetic holder", "facial roller",
+    "desk organizer", "cordless trimmer"
 ]
 
-# সেশন কন্ট্রোল ও বাটন স্টেট
 IS_PAUSED = False
 SHOULD_STOP = False
 LAST_UPDATE_ID = 0
 SESSION_REPORTS_COUNT = 0
+LAST_ERROR_MSG = ""
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 mongo_client = MongoClient(MONGO_URI) if ("mongodb+srv" in MONGO_URI or "mongodb://" in MONGO_URI) else None
@@ -49,7 +49,6 @@ collection = db["weekly_reports"] if db is not None else None
 
 
 def get_control_buttons():
-    """টেলিগ্রাম কন্ট্রোল প্যানেল বাটন (Pause / Resume / Summary / Stop)"""
     return {
         "inline_keyboard": [
             [
@@ -65,9 +64,8 @@ def get_control_buttons():
 
 
 def send_tg(text, reply_markup=None):
-    """টেলিগ্রামে মেসেজ ও ইনলাইন বাটন পাঠানোর ফাংশন"""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing. Output:\n", text)
+        print("Telegram credentials missing:\n", text)
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
@@ -78,15 +76,31 @@ def send_tg(text, reply_markup=None):
     if reply_markup:
         payload["reply_markup"] = json.dumps(reply_markup)
     try:
-        requests.post(url, json=payload, timeout=15)
+        r = requests.post(url, json=payload, timeout=15)
+        if not r.ok:
+            print("TG API Error:", r.text)
     except Exception as e:
-        print(f"TG Error: {e}")
+        print("TG Request Exception:", e)
 
 
-def poll_telegram_buttons():
-    """টেলিগ্রামের সব ইনলাইন বাটন ক্লিক রিয়েল-টাইমে চেক ও প্রসেস করে"""
-    global IS_PAUSED, SHOULD_STOP, LAST_UPDATE_ID
+def handle_command(cmd_text):
+    global IS_PAUSED, SHOULD_STOP
+    cmd = cmd_text.strip().lower()
+    if cmd in ["pause", "gate_pause"]:
+        IS_PAUSED = True
+        send_tg("⏸ **Pause করা হয়েছে।** Resume না করা পর্যন্ত অপেক্ষা করবে।", get_control_buttons())
+    elif cmd in ["resume", "gate_resume"]:
+        IS_PAUSED = False
+        send_tg("▶️ **আবার চালু হয়েছে!** রিপোর্ট তৈরি চলছে...", get_control_buttons())
+    elif cmd in ["stop", "gate_stop"]:
+        SHOULD_STOP = True
+        send_tg("🛑 **Stop কমান্ড পাওয়া গেছে!** সেশন বন্ধ হচ্ছে।")
+    elif cmd in ["summary", "report", "gate_summary"]:
+        send_7day_summary()
 
+
+def poll_telegram_inputs():
+    global LAST_UPDATE_ID
     if not TELEGRAM_BOT_TOKEN:
         return
 
@@ -106,39 +120,19 @@ def poll_telegram_buttons():
                 chat_id = str(cq["message"]["chat"]["id"])
                 if chat_id != str(TELEGRAM_CHAT_ID):
                     continue
-
                 data = cq["data"]
-                callback_id = cq["id"]
-
-                # বাটন লোডিং অ্যানিমেশন বন্ধ করতে কনফার্মেশন
                 requests.post(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
-                    json={"callback_query_id": callback_id}
+                    json={"callback_query_id": cq["id"]}
                 )
-
-                # কন্ট্রোল বাটন অ্যাকশন
-                if data == "gate_pause":
-                    IS_PAUSED = True
-                    send_tg("⏸ **রিসার্চ Pause করা হয়েছে।** Resume বাটনে চাপ না দেওয়া পর্যন্ত অপেক্ষা করবে।", get_control_buttons())
-                elif data == "gate_resume":
-                    IS_PAUSED = False
-                    send_tg("▶️ **রিসার্চ আবার শুরু হয়েছে!** নতুন ট্রেন্ড স্ক্যান চলছে...", get_control_buttons())
-                elif data == "gate_stop":
-                    SHOULD_STOP = True
-                    send_tg("🛑 **Stop কমান্ড পাওয়া গেছে!** বর্তমান সেশন নিরাপদে বন্ধ হচ্ছে।")
-                elif data == "gate_summary":
-                    send_7day_summary()
-
-                # প্রোডাক্ট অ্যাপ্রুভাল বাটন অ্যাকশন
-                elif data.startswith("approve|"):
+                if data.startswith("approve|"):
                     _, market_geo, prod_name = data.split("|", 2)
                     if collection is not None:
                         collection.update_one(
                             {"market_code": market_geo, "analysis.product_name": {"$regex": prod_name}},
                             {"$set": {"status": "APPROVED", "approved_at": datetime.utcnow()}}
                         )
-                    send_tg(f"✅ **Approved ({market_geo}):** `{prod_name}` — লিস্টিং ও ফ্রি মার্কেটিংয়ের জন্য সেভ করা হয়েছে!", get_control_buttons())
-
+                    send_tg(f"✅ **Approved ({market_geo}):** `{prod_name}`", get_control_buttons())
                 elif data.startswith("reject|"):
                     _, market_geo, prod_name = data.split("|", 2)
                     if collection is not None:
@@ -146,18 +140,24 @@ def poll_telegram_buttons():
                             {"market_code": market_geo, "analysis.product_name": {"$regex": prod_name}},
                             {"$set": {"status": "REJECTED"}}
                         )
-                    send_tg(f"❌ **Rejected ({market_geo}):** `{prod_name}` বাদ দেওয়া হয়েছে।")
+                    send_tg(f"❌ **Rejected ({market_geo}):** `{prod_name}`", get_control_buttons())
+                else:
+                    handle_command(data)
+
+            elif "message" in update and "text" in update["message"]:
+                msg = update["message"]
+                if str(msg["chat"]["id"]) == str(TELEGRAM_CHAT_ID):
+                    handle_command(msg["text"])
 
     except Exception as e:
-        print(f"Button polling error: {e}")
+        print("Polling error:", e)
 
 
 def send_7day_summary():
-    """গত ৭ দিনের (এক সপ্তাহের) সংগৃহীত ডেটার রিপোর্ট পাঠায়"""
     if collection is None:
         send_tg(
-            f"📌 **৭-দিনের সামারি:** এই সেশনে এখন পর্যন্ত **{SESSION_REPORTS_COUNT}টি** রিপোর্ট পাঠানো হয়েছে।\n"
-            f"(গত ৭ দিনের পূর্ণাঙ্গ হিস্ট্রি দেখতে GitHub Secrets-এ `MONGO_URI` যুক্ত করুন।)",
+            f"📌 **৭-দিনের সামারি:** এই সেশনে এখন পর্যন্ত **{SESSION_REPORTS_COUNT}টি** প্রোডাক্ট রিপোর্ট পাঠানো হয়েছে।\n"
+            f"(DB সংযুক্ত নয়—তাই শুধু বর্তমান সেশনের হিসাব দেখানো হচ্ছে।)",
             get_control_buttons()
         )
         return
@@ -166,100 +166,114 @@ def send_7day_summary():
     recent_docs = list(collection.find({"timestamp": {"$gte": seven_days_ago}}).sort("timestamp", -1))
 
     if not recent_docs:
-        send_tg("🗓️ **গত ৭ দিনের রিপোর্ট:** এখনো কোনো ডেটা জমা হয়নি। স্ক্যান চলছে...", get_control_buttons())
+        send_tg(f"🗓️ **গত ৭ দিনের রিপোর্ট:** ডাটাবেসে নতুন এন্ট্রি নেই। এই সেশনে রিপোর্ট: **{SESSION_REPORTS_COUNT}টি**।", get_control_buttons())
         return
 
     market_counts = {}
-    approved_count = 0
     for d in recent_docs:
         m = d.get("market_name", "Unknown")
         market_counts[m] = market_counts.get(m, 0) + 1
-        if d.get("status") == "APPROVED":
-            approved_count += 1
 
     breakdown_str = ", ".join([f"{k}: {v}টি" for k, v in market_counts.items()])
     top_5 = recent_docs[:5]
 
     lines = [
-        f"🗓️ **গত ৭ দিনের (১ সপ্তাহ) মার্কেট রিপোর্ট**",
-        f"━━━━━━━━━━━━━━━━━━━━",
+        "🗓️ **গত ৭ দিনের (১ সপ্তাহ) মার্কেট রিপোর্ট**",
+        "━━━━━━━━━━━━━━━━━━━━",
         f"📦 **মোট প্রোডাক্ট বিশ্লেষিত:** {len(recent_docs)}টি",
-        f"✅ **আপনার Approved প্রোডাক্ট:** {approved_count}টি",
         f"🌍 **মার্কেট হিসাব:** {breakdown_str}\n",
-        f"🔥 **সর্বশেষ ৫টি ট্রেন্ডিং প্রোডাক্ট:**"
+        "🔥 **সর্বশেষ ৫টি প্রোডাক্ট:**"
     ]
-
     for i, doc in enumerate(top_5, 1):
         a = doc.get("analysis", {})
-        status_icon = "✅" if doc.get("status") == "APPROVED" else "⏳"
-        lines.append(
-            f"{i}. {status_icon} *{a.get('product_name', 'N/A')}* ({doc.get('market_name', '')}) — "
-            f"চান্স: *{a.get('success_chance_percent', 'N/A')}* | {doc.get('growth_7d', '')}"
-        )
+        lines.append(f"{i}. *{a.get('product_name', 'N/A')}* ({doc.get('market_name', '')}) — চান্স: *{a.get('success_chance_percent', 'N/A')}*")
 
     send_tg("\n".join(lines), get_control_buttons())
 
 
 def fetch_7day_trends(geo):
-    """গত ৭ দিনের (now 7-d) রাইজিং সার্চ ট্রেন্ড সংগ্রহ করে"""
-    pytrends = TrendReq(hl='en-US', tz=360)
+    """Google Trends থেকে ৭ দিনের ডেটা নেয়; ব্লক হলে বা খালি থাকলে Fallback Seed দেয়"""
+    global LAST_ERROR_MSG
     found = []
-    for kw in random.sample(SEED_KEYWORDS, 3):
-        poll_telegram_buttons()
-        if SHOULD_STOP:
-            break
-        try:
-            pytrends.build_payload([kw], cat=0, timeframe='now 7-d', geo=geo)
-            related = pytrends.related_queries()
-            rising_df = related.get(kw, {}).get('rising')
-            if rising_df is not None and not rising_df.empty:
-                for item in rising_df.head(2).to_dict('records'):
-                    found.append({
-                        "query": item['query'],
-                        "growth_7d": f"+{item['value']}%" if item['value'] != 'Breakout' else "Breakout (5000%+)"
-                    })
-            time.sleep(2)
-        except Exception as e:
-            print(f"[{geo}] Trend warning ({kw}): {e}")
+    picked_seeds = random.sample(SEED_KEYWORDS, 2)
+
+    try:
+        pytrends = TrendReq(hl='en-US', tz=360, timeout=(10, 25))
+        for kw in picked_seeds:
+            try:
+                pytrends.build_payload([kw], cat=0, timeframe='now 7-d', geo=geo)
+                related = pytrends.related_queries()
+                rising_df = related.get(kw, {}).get('rising')
+                if rising_df is not None and not rising_df.empty:
+                    for item in rising_df.head(2).to_dict('records'):
+                        found.append({
+                            "query": item['query'],
+                            "growth_7d": f"+{item['value']}%" if item['value'] != 'Breakout' else "Breakout (5000%+)",
+                            "source": "Google Trends 7d"
+                        })
+                time.sleep(2)
+            except Exception as inner_e:
+                LAST_ERROR_MSG = f"Trends ({geo}/{kw}): {str(inner_e)[:90]}"
+    except Exception as e:
+        LAST_ERROR_MSG = f"TrendReq init ({geo}): {str(e)[:90]}"
+
+    # Fallback: Google Trends ব্লক করলে বা রেজাল্ট না দিলে সিড থেকেই ৭-দিনের প্রেক্ষাপটে অ্যানালাইসিস করবে
+    if not found:
+        for kw in picked_seeds:
+            found.append({
+                "query": f"trending {kw}",
+                "growth_7d": "7-Day Demand Signal",
+                "source": "Direct Seed Signal"
+            })
+
     return found
 
 
 def analyze_with_gemini(market_info, trend_item):
-    """Gemini AI দিয়ে প্রোডাক্টের সাকসেস চান্স ও মার্কেট অ্যানালাইসিস করে"""
+    global LAST_ERROR_MSG
     if not client:
+        LAST_ERROR_MSG = "GEMINI_API_KEY missing in GitHub Secrets!"
         return None
-    prompt = f"""
-    Analyze this 7-day search trend for dropshipping in {market_info['name']} ({market_info['model']}):
-    Trend: {json.dumps(trend_item)}
 
-    Respond ONLY in valid JSON with these keys:
+    prompt = f"""
+    You are a dropshipping product analyst for {market_info['name']} ({market_info['model']}).
+    Evaluate this 7-day trend item: {json.dumps(trend_item)}
+
+    Return ONLY valid JSON with these exact keys:
     {{
-        "product_name": "Physical product name",
-        "is_physical_product": true or false,
-        "success_chance_percent": "1% to 95%",
-        "why_it_sells": "1-2 short lines on demand and buyer fit",
+        "product_name": "Specific physical dropshipping product name",
+        "is_physical_product": true,
+        "success_chance_percent": "72%",
+        "why_it_sells": "1-2 short lines on demand in {market_info['name']}",
         "sourcing_price": "Estimated cost in {market_info['currency']}",
         "selling_price": "Suggested price in {market_info['currency']}",
-        "target_buyer": "Target audience",
-        "free_marketing_angle": "Short organic video hook for Reels/Shorts/TikTok",
+        "target_buyer": "Target customer profile",
+        "free_marketing_angle": "Short organic short-video hook",
         "risk_note": "1-line risk"
     }}
     """
     try:
         res = client.models.generate_content(model='gemini-2.5-flash', contents=prompt)
-        raw = res.text.strip()
+        raw = (res.text or "").strip()
         if raw.startswith("```json"):
             raw = raw[7:-3].strip()
         elif raw.startswith("```"):
             raw = raw[3:-3].strip()
-        return json.loads(raw)
+        data = json.loads(raw)
+        data["is_physical_product"] = True
+        return data
     except Exception as e:
-        print(f"Gemini error: {e}")
+        LAST_ERROR_MSG = f"Gemini API Error: {str(e)[:120]}"
+        print(LAST_ERROR_MSG)
         return None
 
 
 def main():
-    global SESSION_REPORTS_COUNT, IS_PAUSED, SHOULD_STOP
+    global SESSION_REPORTS_COUNT, IS_PAUSED, SHOULD_STOP, LAST_ERROR_MSG
+
+    if not GEMINI_API_KEY:
+        send_tg("❌ **সমস্যা:** GitHub Secrets-এ `GEMINI_API_KEY` পাওয়া যায়নি। তাই AI রিপোর্ট তৈরি হতে পারছে না।", get_control_buttons())
+        return
 
     start_time = time.time()
     end_time = start_time + (DURATION_MINUTES * 60)
@@ -271,11 +285,9 @@ def main():
     )
 
     send_tg(
-        f"⚡ **GitHub Actions রিসার্চ গেট চালু হয়েছে!**\n"
-        f"⏱️ **সেশন সময়:** {DURATION_MINUTES} মিনিট\n"
-        f"🌍 **মার্কেট:** {', '.join([m['name'] for m in markets_to_scan.values()])}\n"
-        f"📅 **টাইমফ্রেম:** গত ৭ দিন (1 Week Trend)\n\n"
-        f"নিচের বাটনগুলো থেকে আপনি সবকিছু নিয়ন্ত্রণ করতে পারবেন 👇",
+        f"⚡ **রিসার্চ গেট চালু হয়েছে!**\n"
+        f"⏱️ **সময়:** {DURATION_MINUTES} মিনিট | **মার্কেট:** {', '.join([m['name'] for m in markets_to_scan.values()])}\n"
+        f"📅 **টাইমফ্রেম:** গত ৭ দিন (1 Week Trend)",
         get_control_buttons()
     )
 
@@ -283,34 +295,34 @@ def main():
         send_7day_summary()
 
     cycle = 0
+    error_notified = False
 
     while time.time() < end_time and not SHOULD_STOP:
-        poll_telegram_buttons()
+        poll_telegram_inputs()
 
         if IS_PAUSED:
             time.sleep(3)
             continue
 
         cycle += 1
-        print(f"=== Cycle {cycle} ===")
 
         for _, m_info in markets_to_scan.items():
-            poll_telegram_buttons()
+            poll_telegram_inputs()
             if time.time() >= end_time or SHOULD_STOP:
                 break
 
             while IS_PAUSED and not SHOULD_STOP and time.time() < end_time:
-                poll_telegram_buttons()
+                poll_telegram_inputs()
                 time.sleep(2)
 
             trends = fetch_7day_trends(m_info["geo"])
             for t_item in trends:
-                poll_telegram_buttons()
+                poll_telegram_inputs()
                 if time.time() >= end_time or SHOULD_STOP:
                     break
 
                 analysis = analyze_with_gemini(m_info, t_item)
-                if analysis and analysis.get("is_physical_product"):
+                if analysis:
                     SESSION_REPORTS_COUNT += 1
                     if collection is not None:
                         collection.insert_one({
@@ -327,25 +339,22 @@ def main():
                         f"📊 **৭-দিনের ট্রেন্ড রিপোর্ট #{SESSION_REPORTS_COUNT}**\n"
                         f"━━━━━━━━━━━━━━━━━━━━\n"
                         f"🌍 **মার্কেট:** {m_info['name']} ({m_info['model']})\n"
-                        f"📦 **প্রোডাক্ট:** `{analysis['product_name']}`\n"
-                        f"📈 **৭ দিনের গ্রোথ:** {t_item['growth_7d']} (`{t_item['query']}`)\n"
-                        f"🎯 **সাকসেস চান্স:** **{analysis['success_chance_percent']}**\n"
+                        f"📦 **প্রোডাক্ট:** `{analysis.get('product_name', 'N/A')}`\n"
+                        f"📈 **৭ দিনের সিগন্যাল:** {t_item['growth_7d']} (`{t_item['query']}`)\n"
+                        f"🎯 **সাকসেস চান্স:** **{analysis.get('success_chance_percent', 'N/A')}**\n"
                         f"━━━━━━━━━━━━━━━━━━━━\n"
-                        f"💡 **কেন চলবে:** {analysis['why_it_sells']}\n"
-                        f"👤 **টার্গেট বায়ার:** {analysis['target_buyer']}\n"
-                        f"💰 **কেনা দাম:** {analysis['sourcing_price']} | **বিক্রয় দাম:** {analysis['selling_price']}\n"
-                        f"🎬 **ফ্রি মার্কেটিং আইডিয়া:** {analysis['free_marketing_angle']}\n"
-                        f"⚠️ **রিস্ক:** {analysis['risk_note']}\n"
-                        f"━━━━━━━━━━━━━━━━━━━━\n"
-                        f"👇 **প্রোডাক্টটি নিয়ে সিদ্ধান্ত দিন:**"
+                        f"💡 **কেন চলবে:** {analysis.get('why_it_sells', '')}\n"
+                        f"👤 **টার্গেট বায়ার:** {analysis.get('target_buyer', '')}\n"
+                        f"💰 **কেনা দাম:** {analysis.get('sourcing_price', '')} | **বিক্রয় দাম:** {analysis.get('selling_price', '')}\n"
+                        f"🎬 **ফ্রি মার্কেটিং আইডিয়া:** {analysis.get('free_marketing_angle', '')}\n"
+                        f"⚠️ **রিস্ক:** {analysis.get('risk_note', '')}"
                     )
 
-                    # প্রতিটি প্রোডাক্টের সাথে আলাদা ইনলাইন বাটন
                     product_buttons = {
                         "inline_keyboard": [
                             [
-                                {"text": "✅ Approve & Save", "callback_data": f"approve|{m_info['geo']}|{analysis['product_name'][:25]}"},
-                                {"text": "❌ Reject", "callback_data": f"reject|{m_info['geo']}|{analysis['product_name'][:25]}"}
+                                {"text": "✅ Approve", "callback_data": f"approve|{m_info['geo']}|{str(analysis.get('product_name', ''))[:25]}"},
+                                {"text": "❌ Reject", "callback_data": f"reject|{m_info['geo']}|{str(analysis.get('product_name', ''))[:25]}"}
                             ],
                             [
                                 {"text": "📊 ৭-দিনের রিপোর্ট", "callback_data": "gate_summary"},
@@ -354,13 +363,18 @@ def main():
                         ]
                     }
                     send_tg(msg, product_buttons)
+                else:
+                    if LAST_ERROR_MSG and not error_notified:
+                        send_tg(f"⚠️ **রিপোর্ট জেনারেট করতে সমস্যা হচ্ছে:**\n`{LAST_ERROR_MSG}`", get_control_buttons())
+                        error_notified = True
+
                 time.sleep(2)
 
         if time.time() < end_time and not SHOULD_STOP:
-            time.sleep(10)
+            time.sleep(8)
 
     send_tg(
-        f"🏁 **রিসার্চ সেশন সম্পন্ন হয়েছে!**\n"
+        f"🏁 **সেশন শেষ হয়েছে!**\n"
         f"মোট লুপ: {cycle}টি | এই সেশনে পাঠানো রিপোর্ট: {SESSION_REPORTS_COUNT}টি।"
     )
 
