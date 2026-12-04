@@ -1,0 +1,60 @@
+name: 7-Day Market Research Gate (USA, UK, UAE, KSA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'কত মিনিট চালাবেন? (যেমন 60 = ১ ঘণ্টা, 120 = ২ ঘণ্টা)'
+        required: true
+        default: '60'
+        type: choice
+        options:
+          - '15'
+          - '30'
+          - '60'
+          - '120'
+      target_market:
+        description: 'কোন মার্কেট স্ক্যান করবেন?'
+        required: true
+        default: 'ALL'
+        type: choice
+        options:
+          - 'ALL'
+          - 'US'
+          - 'GB'
+          - 'AE'
+          - 'SA'
+      send_weekly_summary:
+        description: 'শুরুতে গত ৭ দিনের সামারি রিপোর্ট পাঠাবে?'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+jobs:
+  run-research:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies in Runner
+        run: pip install requests pytrends google-genai pymongo
+
+      - name: Run 7-Day Multi-Market Research Engine
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          DURATION_MINUTES: ${{ inputs.duration_minutes }}
+          TARGET_MARKET: ${{ inputs.target_market }}
+          SEND_WEEKLY_SUMMARY: ${{ inputs.send_weekly_summary }}
+        run: python run_7d_research.py
